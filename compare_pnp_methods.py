@@ -115,6 +115,14 @@ def safe_percentile(x, p):
     return float(np.percentile(x, p))
 
 
+def safe_mean(x):
+    x = np.asarray(x, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        return np.nan
+    return float(np.mean(x))
+
+
 def to_float_or_nan(x):
     try:
         if x is None:
@@ -122,15 +130,6 @@ def to_float_or_nan(x):
         return float(x)
     except (TypeError, ValueError):
         return np.nan
-
-
-def is_coplanar(points3d, tol=1e-6):
-    P = np.asarray(points3d, dtype=np.float64)
-    if P.shape[0] < 4:
-        return False
-    Pc = P - P.mean(axis=0, keepdims=True)
-    s = np.linalg.svd(Pc, compute_uv=False)
-    return bool(s[-1] < tol)
 
 
 def is_degenerate_2d(points2d, min_spread_px=1.0):
@@ -356,6 +355,12 @@ def plot_cdf_comparison(outdir, all_results, datasets, metric, xlabel, title):
 
 
 def plot_pareto_multi(outdir, all_summaries, datasets):
+    """
+    Pareto plot uses MEAN values:
+      x = mean SLAB
+      y = failure rate (attempted)
+      color/size = mean runtime (ms)
+    """
     fig, axes = plt.subplots(1, len(datasets), figsize=(18, 5))
     if len(datasets) == 1:
         axes = [axes]
@@ -366,11 +371,11 @@ def plot_pareto_multi(outdir, all_summaries, datasets):
 
         xs, ys, ts, names = [], [], [], []
         for r in summary:
-            ms = to_float_or_nan(r.get("median_SLAB", np.nan))
-            if np.isfinite(ms):
-                xs.append(ms)
+            mS = to_float_or_nan(r.get("mean_SLAB", np.nan))
+            if np.isfinite(mS):
+                xs.append(mS)
                 ys.append(to_float_or_nan(r.get("fail_rate_attempted", 0.0)))
-                ts.append(to_float_or_nan(r.get("median_ms", 0.0)))
+                ts.append(to_float_or_nan(r.get("mean_ms", 0.0)))
                 names.append(r["method"])
 
         if len(xs) > 0:
@@ -386,10 +391,10 @@ def plot_pareto_multi(outdir, all_summaries, datasets):
                             xytext=(5, 5), fontsize=8, alpha=0.8)
 
             if idx == len(datasets) - 1:
-                plt.colorbar(sc, ax=ax, label="median time [ms]")
+                plt.colorbar(sc, ax=ax, label="mean time [ms]")
 
         ax.set_title(f"{dataset}")
-        ax.set_xlabel("median SLAB (lower better)")
+        ax.set_xlabel("mean SLAB (lower better)")
         ax.set_ylabel("failure rate (lower better)")
         ax.grid(True, alpha=0.3)
 
@@ -406,8 +411,8 @@ def plot_heatmap_comparison(outdir, all_summaries, datasets, metric, title):
     matrix[:] = np.nan
 
     for j, dataset in enumerate(datasets):
-        method_dict = {r["method"]: to_float_or_nan(
-            r.get(metric, np.nan)) for r in all_summaries[dataset]}
+        method_dict = {r["method"]: to_float_or_nan(r.get(metric, np.nan))
+                       for r in all_summaries[dataset]}
         for i, method in enumerate(methods):
             matrix[i, j] = method_dict.get(method, np.nan)
 
@@ -483,6 +488,7 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
     with open(gt_file, "r") as f:
         annotations = json.load(f)
 
+    # NOTE: IPPE and IPPE_SQUARE REMOVED
     methods = {
         "ITERATIVE": cv2.SOLVEPNP_ITERATIVE,
         "P3P": cv2.SOLVEPNP_P3P,
@@ -490,8 +496,6 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
         "EPNP": cv2.SOLVEPNP_EPNP,
         "DLS": cv2.SOLVEPNP_DLS,      # OpenCV falls back to EPnP
         "UPNP": cv2.SOLVEPNP_UPNP,    # OpenCV falls back to EPnP
-        "IPPE": cv2.SOLVEPNP_IPPE,    # requires coplanar points
-        "IPPE_SQUARE": cv2.SOLVEPNP_IPPE_SQUARE,  # marker-only (skip)
         "SQPNP": cv2.SOLVEPNP_SQPNP,
     }
 
@@ -528,9 +532,8 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
         pts2d_all = kpts2d[mask]
         pts3d_all = tango_keypoints[mask]
         vis_all = vis[mask]
-        coplanar = is_coplanar(pts3d_all, tol=args.coplanar_tol)
 
-        # ---- FIX 2: common inliers once per image (EPnP-RANSAC) ----
+        # ---- common inliers once per image (EPnP-RANSAC) ----
         common_inliers = None
         if args.use_ransac:
             common_inliers = ransac_inlier_mask_common(
@@ -542,19 +545,10 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
             )
 
         for mname, flag in methods.items():
-            # skip unsupported / not applicable
-            if mname == "IPPE" and not coplanar:
-                counts[mname]["skipped"] += 1
-                continue
-            if mname == "IPPE_SQUARE":
-                counts[mname]["skipped"] += 1
-                continue
-
             counts[mname]["attempted"] += 1
             t0 = time.perf_counter()
 
             ok, R, tvec, rmse = False, None, None, np.nan
-            inlier_mask = None
 
             if args.use_ransac:
                 # need valid common inliers
@@ -567,7 +561,6 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
                 pts2d_use = pts2d_all[common_inliers]
                 pts3d_use = pts3d_all[common_inliers]
                 vis_use = vis_all[common_inliers]
-                inlier_mask = common_inliers
 
                 # avoid SQPNP assertion on degenerate sets
                 if mname == "SQPNP" and is_degenerate_2d(pts2d_use, min_spread_px=args.degen_min_spread_px):
@@ -577,7 +570,8 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
                     continue
 
                 ok, R, tvec, rmse, _ = solve_pnp_generic(
-                    pts2d_use, pts3d_use, K, dist, flag, vis=vis_use)
+                    pts2d_use, pts3d_use, K, dist, flag, vis=vis_use
+                )
 
                 if ok and args.refine and (pts2d_use.shape[0] >= args.refine_min_pts):
                     ok_ref, Rr, tr = refine_iterative(
@@ -596,7 +590,8 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
                     continue
 
                 ok, R, tvec, rmse, _ = solve_pnp_generic(
-                    pts2d_all, pts3d_all, K, dist, flag, vis=vis_all)
+                    pts2d_all, pts3d_all, K, dist, flag, vis=vis_all
+                )
 
                 if ok and args.refine and (pts2d_all.shape[0] >= args.refine_min_pts):
                     ok_ref, Rr, tr = refine_iterative(
@@ -652,6 +647,15 @@ def process_dataset(camera_file, gt_file, pred_dir, args):
             "attempted": attempted,
             "fail": fail,
             "fail_rate_attempted": float(fail_rate) if np.isfinite(fail_rate) else None,
+
+            # --- MEANS (used in Pareto) ---
+            "mean_SLAB": safe_mean(slab_vals),
+            "mean_e_q_rad": safe_mean(eq_vals),
+            "mean_E_t_m": safe_mean(Et_vals),
+            "mean_rmse_px": safe_mean(rmse_vals),
+            "mean_ms": safe_mean(timing[m]["success_ms"]),
+
+            # --- MEDIANS / P90 (keep for other plots) ---
             "median_SLAB": safe_percentile(slab_vals, 50),
             "p90_SLAB": safe_percentile(slab_vals, 90),
             "median_e_q_rad": safe_percentile(eq_vals, 50),
@@ -696,7 +700,6 @@ def main():
                     help="If set, refine with ITERATIVE (LM) after the initial solver.")
     ap.add_argument("--refine_min_pts", type=int, default=6)
 
-    ap.add_argument("--coplanar_tol", type=float, default=1e-6)
     ap.add_argument("--degen_min_spread_px", type=float, default=1.0,
                     help="Min spread in px to consider 2D points non-degenerate (helps avoid SQPnP assertions).")
     ap.add_argument("--print_every", type=int, default=500)
@@ -749,12 +752,19 @@ def main():
         with open(ds_dir / "summary.json", "w") as f:
             json.dump(ds_summary, f, indent=2)
 
-        csv_lines = ["method,ok,attempted,fail,fail_rate,median_SLAB,p90_SLAB,median_e_q_rad,p90_e_q_rad,median_E_t_m,p90_E_t_m,median_rmse_px,p90_rmse_px,median_ms,p90_ms,missing,few_pts,skipped"]
+        # include mean_* in CSV too (useful for Pareto inspection)
+        csv_lines = [
+            "method,ok,attempted,fail,fail_rate,"
+            "mean_SLAB,mean_e_q_rad,mean_E_t_m,mean_rmse_px,mean_ms,"
+            "median_SLAB,p90_SLAB,median_e_q_rad,p90_e_q_rad,median_E_t_m,p90_E_t_m,median_rmse_px,p90_rmse_px,median_ms,p90_ms,"
+            "missing,few_pts,skipped"
+        ]
         for r in ds_summary:
             m = r["method"]
             c = ds_counts[m]
             csv_lines.append(
                 f"{m},{r['ok']},{r['attempted']},{r['fail']},{r['fail_rate_attempted']},"
+                f"{r['mean_SLAB']},{r['mean_e_q_rad']},{r['mean_E_t_m']},{r['mean_rmse_px']},{r['mean_ms']},"
                 f"{r['median_SLAB']},{r['p90_SLAB']},"
                 f"{r['median_e_q_rad']},{r['p90_e_q_rad']},"
                 f"{r['median_E_t_m']},{r['p90_E_t_m']},"
@@ -797,7 +807,10 @@ def main():
     plot_cdf_comparison(plots_dir, all_results, datasets,
                         "E_t", "E_t [m]", "Translation error CDF per dataset")
 
+    # Pareto uses mean_* now
     plot_pareto_multi(plots_dir, all_summaries, datasets)
+
+    # keep heatmaps on median_* unless you want them on mean_* too
     plot_heatmap_comparison(plots_dir, all_summaries, datasets,
                             "median_SLAB", "Heatmap: median SLAB (lower is better)")
     plot_heatmap_comparison(plots_dir, all_summaries, datasets,
@@ -806,15 +819,15 @@ def main():
                             "median_ms", "Heatmap: median runtime [ms] (lower is better)")
     plot_ranking_table(plots_dir, all_summaries, datasets)
 
-    # Aggregated ranking CSV (mean rank based on median_SLAB across datasets)
+    # Aggregated ranking CSV (mean rank based on median_SLAB across datasets) - unchanged
     methods = sorted({r["method"] for r in all_summaries[datasets[0]]})
 
-    med_slab = {ds: {r["method"]: to_float_or_nan(
-        r.get("median_SLAB", np.nan)) for r in all_summaries[ds]} for ds in datasets}
-    fail_rate = {ds: {r["method"]: to_float_or_nan(r.get(
-        "fail_rate_attempted", np.nan)) for r in all_summaries[ds]} for ds in datasets}
-    med_ms = {ds: {r["method"]: to_float_or_nan(
-        r.get("median_ms", np.nan)) for r in all_summaries[ds]} for ds in datasets}
+    med_slab = {ds: {r["method"]: to_float_or_nan(r.get("median_SLAB", np.nan))
+                     for r in all_summaries[ds]} for ds in datasets}
+    fail_rate = {ds: {r["method"]: to_float_or_nan(r.get("fail_rate_attempted", np.nan))
+                      for r in all_summaries[ds]} for ds in datasets}
+    med_ms = {ds: {r["method"]: to_float_or_nan(r.get("median_ms", np.nan))
+                   for r in all_summaries[ds]} for ds in datasets}
 
     def rank_map(values_by_method):
         items = []

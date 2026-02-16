@@ -150,7 +150,7 @@ def run_inference(
     model_path,
     images_dir,
     output_dir,
-    conf_threshold=0.25,
+    conf_threshold=0.05,
     img_size=640,
     kp_vis_thr=0.5,
     count_only_detected=False,

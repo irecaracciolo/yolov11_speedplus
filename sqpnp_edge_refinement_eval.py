@@ -717,12 +717,40 @@ def evaluate(args):
                     dbg_out = str(debug_dir / f"{stem}_overlay.png")
                 okr, Rr, tr, info = refine_pose_edges(
                     img, K, R1, t1v, cfg, debug_out=dbg_out)
-                te1 = time.perf_counter()
-                t_edge.append(te1 - te0)
-                edge_info = info
+
+            # info può essere None -> rendiamolo sempre un dict
+                edge_info = info if isinstance(info, dict) else {}
+                edge_info["success"] = bool(okr)
+
+            # Default: NON accetto il refine finché non dimostra di migliorare
+                edge_info["accepted"] = False
+
                 if okr:
-                    refined_success += 1
-                    R_fin, t_fin_v = Rr, tr
+                    # Calcolo RMSE della posa raffinata (stessa metrica che già usi dopo)
+                    rm_val_r = reprojection_rmse(
+                        Rr, tr, pts3d_valid, pts2d_valid, K)
+                    rm_all_r = reprojection_rmse(
+                        Rr, tr, TANGO_KEYPOINTS, k2d_all, K)
+
+            # Log: confronto prima/dopo
+                    edge_info["RMSE_valid_px_before"] = float(
+                        rm_val_p) if np.isfinite(rm_val_p) else None
+                    edge_info["RMSE_valid_px_after"] = float(
+                        rm_val_r) if np.isfinite(rm_val_r) else None
+                    edge_info["RMSE_all11_px_before"] = float(
+                        rm_all_p) if np.isfinite(rm_all_p) else None
+                    edge_info["RMSE_all11_px_after"] = float(
+                        rm_all_r) if np.isfinite(rm_all_r) else None
+
+                # Regola di accettazione:
+                # accetta SOLO se migliora l'RMSE sui keypoint validi (puoi cambiare criterio se vuoi)
+                    if np.isfinite(rm_val_r) and np.isfinite(rm_val_p) and (rm_val_r < rm_val_p):
+                        edge_info["accepted"] = True
+                        refined_success += 1
+                        R_fin, t_fin_v = Rr, tr
+                    else:
+                        # Fallback: tengo Top-K
+                        okr = False
 
         # ---- FINAL metrics ----
         E_t_fin = float(np.linalg.norm(
@@ -778,7 +806,7 @@ def evaluate(args):
                 "RMSE_all11_px": float(rm_all_p) if np.isfinite(rm_all_p) else None,
                 "score_pose_spec2021": float(sc_pose_p) if np.isfinite(sc_pose_p) else None,
                 "t_pred": np.asarray(t1v, dtype=float).reshape(3).tolist(),
-                "q_pred_wxyz": R_to_quat_wxyz(R1.T).tolist(),
+                "q_pred_wxyz": R_to_quat_wxyz(R1).tolist(),
             },
             "FINAL": {
                 "E_t_m": float(E_t_fin),
@@ -790,7 +818,7 @@ def evaluate(args):
                 "RMSE_all11_px": float(rm_all_f) if np.isfinite(rm_all_f) else None,
                 "score_pose_spec2021": float(sc_pose_f) if np.isfinite(sc_pose_f) else None,
                 "t_pred": np.asarray(t_fin_v, dtype=float).reshape(3).tolist(),
-                "q_pred_wxyz": R_to_quat_wxyz(R_fin.T).tolist(),
+                "q_pred_wxyz": R_to_quat_wxyz(R_fin).tolist(),
             },
             "edge_refine": edge_info,
         })
